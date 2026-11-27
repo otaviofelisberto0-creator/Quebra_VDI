@@ -1,1 +1,36 @@
+name: Publicar base em Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag da Release, por exemplo dados-2026-09"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Localizar JSON AQV mais recente
+        id: asset
+        shell: bash
+        run: |
+          FILE=$(find data -maxdepth 1 -type f -name 'AQV-??-??.json' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
+          test -n "$FILE" || { echo "Nenhum data/AQV-AA-MM.json encontrado"; exit 1; }
+          echo "file=$FILE" >> "$GITHUB_OUTPUT"
+          echo "name=$(basename "$FILE")" >> "$GITHUB_OUTPUT"
+      - name: Criar Release e anexar JSON
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag }}
+          name: Base ${{ steps.asset.outputs.name }}
+          body: "Base processada da Análise de Quebra Qualificada RPS."
+          make_latest: true
+          files: ${{ steps.asset.outputs.file }}
 
