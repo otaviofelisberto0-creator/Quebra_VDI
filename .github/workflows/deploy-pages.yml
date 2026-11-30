@@ -4,7 +4,10 @@ on:
     branches: [main]
     paths:
       - 'index.html'
+      - 'data/**'
       - '.github/workflows/deploy-pages.yml'
+  release:
+    types: [published, edited]
   workflow_dispatch:
 permissions:
   contents: read
@@ -15,12 +18,47 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
+    runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
-    runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - name: Preparar JSONs das Releases para o Pages
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          mkdir -p data
+          python3 - <<'PY'
+          import json,os,subprocess,re,pathlib,datetime
+          repo=os.environ['GH_REPO']
+          releases=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases?per_page=100'],text=True))
+          chosen={}
+          for release in releases:
+              if release.get('draft') or release.get('prerelease'): continue
+              for asset in release.get('assets',[]):
+                  name=asset['name']
+                  if re.fullmatch(r'AQV-\d{2}-(0[1-9]|1[0-2])\.json',name) and name not in chosen:
+                      chosen[name]=asset
+          if not chosen: raise SystemExit('ERRO: Nenhum JSON AQV encontrado nas Releases. Publicacao interrompida.')
+          manifest=[]
+          for name,asset in sorted(chosen.items()):
+              target=pathlib.Path('data')/name
+              with target.open('wb') as f:
+                  subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{asset["id"]}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              try:
+                  payload=json.loads(target.read_text(encoding='utf-8'))
+                  model=payload.get('model',payload)
+                  assert isinstance(model.get('rows'),list) and isinstance(model.get('coverage'),list)
+                  assert model['rows'] and model['coverage']
+              except Exception as e:
+                  raise SystemExit(f'ERRO: {name} nao e JSON AQV valido: {e}')
+              manifest.append({'name':name,'updated':asset.get('updated_at','')})
+          (pathlib.Path('data')/'manifest.json').write_text(json.dumps({'files':manifest},ensure_ascii=False),encoding='utf-8')
+          print('Bases publicadas no Pages:',[x['name'] for x in manifest])
+          PY
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
