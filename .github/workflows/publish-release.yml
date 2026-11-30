@@ -1,36 +1,44 @@
 name: Publicar base em Release
-
 on:
   workflow_dispatch:
     inputs:
-      tag:
-        description: "Tag da Release, por exemplo dados-2026-09"
+      month:
+        description: 'Mes da base no formato AA-MM (exemplo 26-11)'
         required: true
         type: string
-
 permissions:
   contents: write
-
 jobs:
   release:
     runs-on: ubuntu-latest
     steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-      - name: Localizar JSON AQV mais recente
+      - uses: actions/checkout@v4
+      - name: Validar arquivo e cobertura
         id: asset
         shell: bash
+        env:
+          MONTH: ${{ inputs.month }}
         run: |
-          FILE=$(find data -maxdepth 1 -type f -name 'AQV-??-??.json' -printf '%T@ %p\n' | sort -nr | head -1 | cut -d' ' -f2-)
-          test -n "$FILE" || { echo "Nenhum data/AQV-AA-MM.json encontrado"; exit 1; }
-          echo "file=$FILE" >> "$GITHUB_OUTPUT"
-          echo "name=$(basename "$FILE")" >> "$GITHUB_OUTPUT"
-      - name: Criar Release e anexar JSON
+          python3 - <<'PY'
+          import json,os,re
+          month=os.environ['MONTH']
+          if not re.fullmatch(r'\d{2}-(0[1-9]|1[0-2])',month): raise SystemExit('Mes invalido: use AA-MM')
+          path=f'data/AQV-{month}.json'
+          with open(path,encoding='utf-8') as f: payload=json.load(f)
+          model=payload.get('model',payload)
+          if not isinstance(model.get('rows'),list) or not isinstance(model.get('coverage'),list) or not isinstance(model.get('days'),list): raise SystemExit('JSON AQV invalido')
+          target='20'+month.replace('-','-')
+          if not any(str(c).startswith(target+'|') for c in model['coverage']): raise SystemExit('Arquivo sem cobertura do mes solicitado')
+          if any(not str(c).startswith(target+'|') for c in model['coverage']): raise SystemExit('Arquivo inclui outros meses. Publique um mes por arquivo.')
+          with open(os.environ['GITHUB_OUTPUT'],'a') as out:
+            print('file='+path,file=out)
+            print('tag='+month,file=out)
+          PY
+      - name: Criar ou atualizar Release mensal
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.tag }}
-          name: Base ${{ steps.asset.outputs.name }}
-          body: "Base processada da Análise de Quebra Qualificada RPS."
+          tag_name: ${{ steps.asset.outputs.tag }}
+          name: Base ${{ steps.asset.outputs.tag }}
           make_latest: true
+          overwrite_files: true
           files: ${{ steps.asset.outputs.file }}
-
