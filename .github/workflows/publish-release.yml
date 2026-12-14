@@ -17,53 +17,39 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Identificar e validar arquivos mensais
-        id: files
-        env:
-          EVENT: ${{ github.event_name }}
-          BEFORE: ${{ github.event.before }}
-          AFTER: ${{ github.sha }}
-        run: |
-          python3 - <<'PY'
-          import json,os,re,subprocess
-          from pathlib import Path
-          files=sorted(Path('data').glob('AQV-??-??.json'))
-          if os.environ['EVENT']=='push':
-              before=os.environ.get('BEFORE','')
-              after=os.environ['AFTER']
-              if before and before!='0'*40:
-                  changed=subprocess.check_output(['git','diff','--name-only',before,after],text=True).splitlines()
-                  files=[p for p in files if str(p) in changed]
-          result=[]
-          for path in files:
-              m=re.fullmatch(r'AQV-(\d{2})-(0[1-9]|1[0-2])\.json',path.name)
-              if not m: continue
-              month=f'20{m[1]}-{m[2]}'
-              with path.open(encoding='utf-8') as f: payload=json.load(f)
-              data=payload.get('model',payload)
-              if not isinstance(data,dict) or not all(isinstance(data.get(k),list) for k in ('rows','coverage','days')):
-                  raise SystemExit(f'{path}: estrutura AQV invalida')
-              coverage=[str(x) for x in data['coverage']]
-              if not coverage or any(not x.startswith(month+'|') for x in coverage):
-                  raise SystemExit(f'{path}: cobertura nao corresponde exclusivamente a {month}')
-              if not data['rows']: raise SystemExit(f'{path}: sem registros')
-              result.append({'file':str(path),'tag':m[1]+'-'+m[2]})
-          Path('release-files.json').write_text(json.dumps(result))
-          print('Arquivos validados:',result)
-          PY
-      - name: Publicar cada mes na Release correspondente
+      - name: Validar e publicar JSONs mensais
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.sha }}
+        shell: bash
         run: |
           python3 - <<'PY'
-          import json,os,subprocess
-          for item in json.load(open('release-files.json')):
-              tag=item['tag'];file=item['file']
-              check=subprocess.run(['gh','release','view',tag],capture_output=True)
+          import json, os, re, subprocess
+          from pathlib import Path
+          files = sorted(Path('data').glob('AQV-??-??.json'))
+          if os.environ['EVENT'] == 'push':
+              before, after = os.environ.get('BEFORE',''), os.environ['AFTER']
+              if before and before != '0'*40:
+                  changed = subprocess.check_output(['git','diff','--name-only',before,after],text=True).splitlines()
+                  files = [p for p in files if str(p) in changed]
+          for path in files:
+              match = re.fullmatch(r'AQV-(\d{2})-(0[1-9]|1[0-2])\.json',path.name)
+              if not match: continue
+              month = f'20{match[1]}-{match[2]}'
+              payload = json.loads(path.read_text(encoding='utf-8-sig'))
+              model = payload.get('model', payload)
+              if not isinstance(model,dict) or not all(isinstance(model.get(k),list) for k in ('rows','coverage','days')):
+                  raise SystemExit(f'{path}: estrutura invalida')
+              if not model['rows'] or not model['coverage'] or any(not str(c).startswith(month+'|') for c in model['coverage']):
+                  raise SystemExit(f'{path}: dados ou competencia invalidos')
+              tag = match[1]+'-'+match[2]
+              check = subprocess.run(['gh','release','view',tag,'--repo',os.environ['GH_REPO']],capture_output=True)
               if check.returncode:
-                  subprocess.run(['gh','release','create',tag,file,'--title','Base '+tag,'--notes','Base AQV mensal validada'],check=True)
+                  subprocess.run(['gh','release','create',tag,str(path),'--repo',os.environ['GH_REPO'],'--title','Base '+tag,'--notes','Base AQV mensal validada'],check=True)
               else:
-                  subprocess.run(['gh','release','upload',tag,file,'--clobber'],check=True)
-              print('Publicado:',tag,file)
+                  subprocess.run(['gh','release','upload',tag,str(path),'--repo',os.environ['GH_REPO'],'--clobber'],check=True)
+              print('Release atualizada:',tag,path)
           PY
