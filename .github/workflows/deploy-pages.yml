@@ -4,10 +4,14 @@ on:
     branches: [main]
     paths:
       - 'index.html'
-      - 'data/**'
       - '.github/workflows/deploy-pages.yml'
   release:
-    types: [published, edited]
+    types: [published, edited, released]
+  workflow_run:
+    workflows: ['Publicar base em Release']
+    types: [completed]
+  schedule:
+    - cron: "*/30 * * * *"
   workflow_dispatch:
 permissions:
   contents: read
@@ -18,46 +22,67 @@ concurrency:
   cancel-in-progress: false
 jobs:
   deploy:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Preparar JSONs das Releases para o Pages
+        with:
+          ref: main
+      - name: Preparar arquivos oficiais das Releases
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
-          mkdir -p data
           python3 - <<'PY'
-          import json,os,subprocess,re,pathlib,datetime
-          repo=os.environ['GH_REPO']
-          releases=json.loads(subprocess.check_output(['gh','api',f'repos/{repo}/releases?per_page=100'],text=True))
-          chosen={}
+          import json, os, pathlib, re, subprocess
+          repo = os.environ['GH_REPO']
+          def gh(*args):
+              return subprocess.check_output(['gh', *args], text=True)
+          releases = json.loads(gh('api', f'repos/{repo}/releases?per_page=100'))
+          chosen = {}
           for release in releases:
-              if release.get('draft') or release.get('prerelease'): continue
-              for asset in release.get('assets',[]):
-                  name=asset['name']
-                  if re.fullmatch(r'AQV-\d{2}-(0[1-9]|1[0-2])\.json',name) and name not in chosen:
-                      chosen[name]=asset
-          if not chosen: raise SystemExit('ERRO: Nenhum JSON AQV encontrado nas Releases. Publicacao interrompida.')
-          manifest=[]
-          for name,asset in sorted(chosen.items()):
-              target=pathlib.Path('data')/name
-              with target.open('wb') as f:
-                  subprocess.run(['gh','api',f'repos/{repo}/releases/assets/{asset["id"]}','-H','Accept: application/octet-stream'],stdout=f,check=True)
+              if release.get('draft') or release.get('prerelease'):
+                  continue
+              for asset in release.get('assets', []):
+                  name = asset['name']
+                  if re.fullmatch(r'AQV-\d{2}-(0[1-9]|1[0-2])\.json', name) and name not in chosen:
+                      chosen[name] = (release['tag_name'], asset)
+          if not chosen:
+              raise SystemExit('Nenhum AQV-AA-MM.json encontrado nas Releases oficiais.')
+          data = pathlib.Path('data')
+          data.mkdir(exist_ok=True)
+          # Remove somente arquivos AQV gerados anteriormente.
+          for old in data.glob('AQV-??-??.json'):
+              old.unlink()
+          manifest, errors = [], []
+          for name, (tag, asset) in sorted(chosen.items()):
               try:
-                  payload=json.loads(target.read_text(encoding='utf-8'))
-                  model=payload.get('model',payload)
-                  assert isinstance(model.get('rows'),list) and isinstance(model.get('coverage'),list)
-                  assert model['rows'] and model['coverage']
-              except Exception as e:
-                  raise SystemExit(f'ERRO: {name} nao e JSON AQV valido: {e}')
-              manifest.append({'name':name,'updated':asset.get('updated_at','')})
-          (pathlib.Path('data')/'manifest.json').write_text(json.dumps({'files':manifest},ensure_ascii=False),encoding='utf-8')
-          print('Bases publicadas no Pages:',[x['name'] for x in manifest])
+                  subprocess.run(['gh', 'release', 'download', tag, '--repo', repo,
+                                  '--pattern', name, '--dir', str(data), '--clobber'], check=True)
+                  target = data / name
+                  payload = json.loads(target.read_text(encoding='utf-8-sig'))
+                  model = payload.get('model', payload)
+                  if not isinstance(model, dict) or not all(isinstance(model.get(k), list) for k in ('rows','coverage','days')):
+                      raise ValueError('estrutura rows/coverage/days invalida')
+                  if not model['rows'] or not model['coverage']:
+                      raise ValueError('base sem registros ou cobertura')
+                  month = '20' + name[4:6] + '-' + name[7:9]
+                  if any(not str(c).startswith(month+'|') for c in model['coverage']):
+                      raise ValueError('cobertura nao corresponde a competencia '+month)
+                  manifest.append({'name': name, 'updated': asset.get('updated_at','')})
+              except Exception as exc:
+                  (data / name).unlink(missing_ok=True)
+                  errors.append(f'{name}: {exc}')
+          if errors:
+              print('AVISOS: ' + ' | '.join(errors))
+          if not manifest:
+              raise SystemExit('Nenhuma base valida disponivel para publicar.')
+          (data / 'manifest.json').write_text(json.dumps({'files': manifest}, ensure_ascii=False), encoding='utf-8')
+          print('Arquivos disponibilizados:', [x['name'] for x in manifest])
           PY
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
